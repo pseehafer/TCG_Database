@@ -8,15 +8,20 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="homePage.css">
-</head> 
+</head>
 <body>
     <div id="container">
         <header id="header">
             <a class="brand" href="homePage.html">TCG Database</a>
             <nav id="sub-header" aria-label="Main">
-                <a href="inventory.html" id="inventory">Inventory</a>
-                <a href="import.html" id="import">Import</a>
-                <a href="list-builder.html" id="list-builder">List Builder</a>
+                <a href="inventory.php" id="inventory">Inventory</a>
+                <a href="import.php" id="import">Import</a>
+                <a href="list-builder.php" id="list-builder">List Builder</a>
+                <a href="portfolio.php" id="portfolio">Portfolio</a>
+                <a href="catalog_sync.php" id="catalog">Card Catalog</a>
+                <a href="backup.php" id="backup">Backups</a>
+                <a href="kiosk.php" id="kiosk">Customer Lookup</a>
+                <a href="login.php?signout=1" class="signout">Sign out</a>
             </nav>
         </header>
 
@@ -25,7 +30,7 @@
             <p class="lead">Search your collection by card name, set, or number.</p>
 
             <search>
-                <form action="/search" method="get" class="search-form">
+                <form action="inventory.php" method="get" class="search-form">
                     <fieldset class="game-picker">
                         <legend class="visually-hidden">Game</legend>
                         <label>
@@ -57,11 +62,11 @@
                 </form>
             </search>
 
-            <p class="hint">Not seeing a card? Add it from <a href="import.html">Import</a>.</p>
+            <p class="hint">Not seeing a card? Add it from <a href="import.php">Import</a>.</p>
         </main>
 
         <footer id="footer">
-            <p>&copy; 2026 TCG Database. All rights reserved.</p>
+            <p>TCG Database &copy; 2026 Parker Seehafer. All rights reserved. · <a href="license.php">License</a></p>
         </footer>
     </div>
 </body>
