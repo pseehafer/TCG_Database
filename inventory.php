@@ -148,7 +148,8 @@ if (in_array($act, ['catalog_search', 'get_card', 'save_card', 'delete_card'], t
                     }
                     $numValue = $denoms[$setValue] ?? null ? $num . '/' . $denoms[$setValue] : $num;
                 } else {
-                    $setValue = $r['set_name'] ?: $r['set_code'];
+                    // Magic: the set code printed on the card ("DFT"), as the spreadsheets write it, so both land in the same row
+                    $setValue = $r['set_code'] ? strtoupper($r['set_code']) : (string)$r['set_name'];
                     $numValue = (string)$r['number'];
                 }
                 // Other details (e.g. regulation mark) copied from a copy of this printing already in stock
@@ -158,7 +159,8 @@ if (in_array($act, ['catalog_search', 'get_card', 'save_card', 'delete_card'], t
                     $x->execute([$setValue, $numValue, explode('/', $numValue)[0] . '/%']);
                     $extra = $x->fetch(PDO::FETCH_ASSOC) ?: new stdClass();
                 }
-                $out[] = ['catalog_id' => (int)$r['id'], 'name' => $r['name'], 'extra' => $extra, 'set_label' => trim(($r['set_name'] ?? '') . ($r['set_alt'] ? ' (' . $r['set_alt'] . ')' : '')),
+                $code = $game === 'pokemon' ? $r['set_alt'] : ($r['set_code'] ? strtoupper($r['set_code']) : null);
+                $out[] = ['catalog_id' => (int)$r['id'], 'name' => $r['name'], 'extra' => $extra, 'set_label' => trim(($r['set_name'] ?? '') . ($code ? ' (' . $code . ')' : '')),
                           'set' => (string)$setValue, 'number' => $numValue, 'released' => $r['released'], 'image' => $r['image_url']];
             }
             echo json_encode(['results' => $out], JSON_UNESCAPED_UNICODE);
