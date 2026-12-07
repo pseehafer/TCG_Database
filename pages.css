@@ -391,6 +391,22 @@ form.inline { display: inline; margin: 0; }
 .toast button.link { color: var(--ink); }
 @media (prefers-reduced-motion: reduce) { .adjust { transition: none; } .card.bump .qty { animation: none; } }
 
+/* Live updates: a tile added or changed on another computer fades in and glows for a moment */
+@keyframes liveFlash {
+    0%   { box-shadow: 0 0 0 4px var(--accent), 0 8px 22px rgba(42, 91, 215, 0.35); opacity: 0.35; transform: scale(0.97); }
+    25%  { opacity: 1; transform: none; }
+    100% { box-shadow: 0 0 0 0 rgba(42, 91, 215, 0); }
+}
+.group-card.live-flash .art { animation: liveFlash 2.4s ease-out; }
+.group-card.live-flash .qty { animation: bump 0.5s ease 0.2s; }
+.live-note { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.live-note[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) {
+    @keyframes liveFlashCalm { 0% { box-shadow: 0 0 0 4px var(--accent); } 100% { box-shadow: 0 0 0 0 rgba(42, 91, 215, 0); } }
+    .group-card.live-flash .art { animation: liveFlashCalm 2.4s linear; }
+    .group-card.live-flash .qty { animation: none; }
+}
+
 /* ---------- Add / edit a card (inventory) ---------- */
 .inventory-page .page-top { margin-bottom: 0; }
 .inventory-page .page-top h1 { margin: 0; }

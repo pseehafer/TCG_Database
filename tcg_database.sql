@@ -123,6 +123,18 @@ CREATE TABLE IF NOT EXISTS `pull_log` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---------------------------------------------------------------
+-- Live updates: every inventory change, so open Inventory pages show cards added on other computers.
+-- Filled by triggers on pokemon_inv / mtg_inv, which the app creates by itself (see live_setup in db.php).
+-- ---------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `inventory_changes` (
+  `seq`        BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  `game`       VARCHAR(10) NOT NULL,           -- '*' with row_id 0 = everything may have changed (open pages reload)
+  `row_id`     INT NOT NULL,
+  `changed_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY `idx_changed` (`changed_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ---------------------------------------------------------------
 -- App settings (schema version, last catalog download)
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `app_meta` (

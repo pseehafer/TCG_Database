@@ -155,6 +155,7 @@ function app_db(): PDO {
         if (meta_get($pdo, "schema:$t") === $sig) continue;
         migrate_table($pdo, $t);
         meta_set($pdo, "schema:$t", SCHEMA_VERSION . ':' . implode(',', array_values(table_columns($pdo, $t))));
+        $pdo->exec("DELETE FROM app_meta WHERE k = 'live:triggers'");   // the columns changed: rebuild the live-update triggers below
     }
 
     if (meta_get($pdo, 'images:matcher') !== '4') { // pictures matched by the older, looser rules get re-matched
@@ -252,7 +253,68 @@ function app_db(): PDO {
         if (!isset(table_columns($pdo, 'card_list_items', true)['pref'])) $pdo->exec('ALTER TABLE card_list_items ADD COLUMN pref VARCHAR(500) NULL');
         meta_set($pdo, 'schema:list_pref', '1');
     }
+
+    if (meta_get($pdo, 'live:triggers') === null) live_setup($pdo);
     return $pdo;
+}
+
+/* ---------- Live updates (open Inventory pages pick up changes made on other computers) ---------- */
+
+const LIVE_KEEP_HOURS = 24;   // how long the change history is kept; a page left closed/hidden longer than this reloads its cards
+const LIVE_MAX_ROWS = 100000; // more rows changed than this between two checks (a restore, a huge import): the page reloads its cards instead
+
+/**
+ * Every change to an inventory row (added, quantity changed, edited, removed) is written to inventory_changes by
+ * database triggers, so every way a row can change (Add card, imports, the List Builder pulling cards, Undo) is caught
+ * in one place. Picture-only changes are not logged: they don't change what a card is or how many there are.
+ * Runs again after a restore (restored tables come back without triggers) or when a table's columns change.
+ */
+function live_setup(PDO $pdo): void {
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS inventory_changes (
+            seq BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            game VARCHAR(10) NOT NULL,                 -- '*' with row_id 0 = everything may have changed (open pages reload)
+            row_id INT NOT NULL,
+            changed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            KEY idx_changed (changed_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        foreach (GAME_TABLES as $g => $t) {
+            if (!isset(table_columns($pdo, $t, true)['id'])) continue;
+            $cols = array_values(table_columns($pdo, $t));   // card columns and quantity (not the picture or row_key)
+            $changed = $cols ? 'NOT (' . implode(' AND ', array_map(fn($c) => "BINARY OLD.`$c` <=> BINARY NEW.`$c`", $cols)) . ')' : 'TRUE';
+            $log = fn(string $row) => 'INSERT INTO inventory_changes (game, row_id) VALUES (' . $pdo->quote($g) . ", $row.id)";
+            $pdo->exec("CREATE OR REPLACE TRIGGER `{$t}_live_ins` AFTER INSERT ON `$t` FOR EACH ROW " . $log('NEW'));
+            $pdo->exec("CREATE OR REPLACE TRIGGER `{$t}_live_upd` AFTER UPDATE ON `$t` FOR EACH ROW BEGIN IF $changed THEN " . $log('NEW') . '; END IF; END');
+            $pdo->exec("CREATE OR REPLACE TRIGGER `{$t}_live_del` AFTER DELETE ON `$t` FOR EACH ROW " . $log('OLD'));
+        }
+        $pdo->exec("INSERT INTO inventory_changes (game, row_id) VALUES ('*', 0)");   // pages already open may be out of date
+        meta_set($pdo, 'live:triggers', '1');
+    } catch (Throwable $e) {
+        // Live updates stay off (pages still work, they just don't update themselves); retried after a restore or migration
+        error_log('TCG Database: live updates unavailable: ' . $e->getMessage());
+        meta_set($pdo, 'live:triggers', 'off');
+    }
+}
+
+function live_on(PDO $pdo): bool { return meta_get($pdo, 'live:triggers') === '1'; }
+
+/**
+ * The point in time (Unix seconds) up to which every change is either saved or rolled back for good, so a page that has
+ * read the changes up to now has missed nothing before it. That's now, unless a transaction is still running (an import
+ * saves the whole spreadsheet at the end): then it's when the oldest one started, because its changes only appear when
+ * it finishes and will carry times from when it ran.
+ */
+function live_horizon(PDO $pdo): int {
+    $tz = $pdo->query('SELECT @@session.time_zone')->fetchColumn();
+    try {
+        $pdo->exec('SET time_zone = SYSTEM');   // the database reports transaction start times in the computer's own time zone
+        [$oldest, $now] = $pdo->query('SELECT UNIX_TIMESTAMP(MIN(trx_started)), UNIX_TIMESTAMP() FROM information_schema.INNODB_TRX')->fetch(PDO::FETCH_NUM);
+        return $oldest === null ? (int)$now : min((int)$now, (int)$oldest);
+    } catch (Throwable $e) {
+        return (int)$pdo->query('SELECT UNIX_TIMESTAMP()')->fetchColumn() - 120;   // can't see transactions: look back two minutes
+    } finally {
+        $pdo->prepare('SET time_zone = ?')->execute([$tz]);
+    }
 }
 
 /* ---------- A chosen printing (kiosk) ---------- */

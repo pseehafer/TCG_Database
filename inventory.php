@@ -331,37 +331,149 @@ if (($_GET['action'] ?? '') === 'adjust' || ($_GET['action'] ?? '') === 'undo_ad
     exit;
 }
 
+/** Games and filters of a list request (the search box, condition and finish). */
+function list_request(array $in): array {
+    $game = $in['game'] ?? 'all';
+    $games = $game === 'all' ? array_keys(GAME_TABLES) : (isset(GAME_TABLES[$game]) ? [$game] : []);
+    if (!$games) throw new RuntimeException('Unknown game.');
+    return [$games, [
+        'q' => trim((string)($in['q'] ?? '')),
+        'cond' => isset(CONDITIONS[$in['cond'] ?? '']) ? $in['cond'] : '',
+        'finish' => isset(FINISHES[$in['finish'] ?? '']) ? $in['finish'] : '',
+    ]];
+}
+
+/** Rows, copies and different cards matching the filters, for the line above the grid. */
+function list_totals(PDO $pdo, array $games, array $f): array {
+    $out = ['total' => 0, 'copies' => 0, 'printings' => 0];
+    foreach ($games as $g) {
+        $c = table_columns($pdo, GAME_TABLES[$g]);
+        $qty = qty_col($c);
+        [$where, $params] = filters_sql($c, $f);
+        $nameC = name_col($c); $setC = set_col($c); $numC = number_col($c);
+        // printings = same card name + set + number (copies in different conditions/finishes share one picture)
+        $distinct = 'LOWER(TRIM(`' . $nameC . '`))' . ($setC ? ", LOWER(TRIM(IFNULL(`$setC`, '')))" : '') . ($numC ? ", LOWER(TRIM(IFNULL(`$numC`, '')))" : '');
+        $st = $pdo->prepare('SELECT COUNT(*), COALESCE(SUM(' . ($qty ? "`$qty`" : '1') . "), 0), COUNT(DISTINCT $distinct) FROM `" . GAME_TABLES[$g] . '`' . ($where ? ' WHERE ' . implode(' AND ', $where) : ''));
+        $st->execute($params);
+        [$n, $copies, $printings] = $st->fetch(PDO::FETCH_NUM);
+        $out['total'] += (int)$n; $out['copies'] += (int)$copies; $out['printings'] += (int)$printings;
+    }
+    return $out;
+}
+
+/* ---------- JSON endpoint: inventory.php?action=changes  (live updates; the page asks every few seconds) ----------
+ * In:  {game, q, cond, finish, since, cursor, pinned, totals}
+ *      since  = the "live" value from the last answer (or from the first page of the list)
+ *      cursor = how far the page has scrolled, as the list endpoint gave it ({"mtg": [name, id] | false, ...})
+ *      pinned = {"mtg": [ids]} cards shown above where the page has scrolled to (ones just added on this computer)
+ *      totals = true to get the totals line recounted, 'if-changed' to get it recounted only if something changed
+ * Out: {live, cards: [rows the page shows or should show, new values], removed: {game: [ids no longer to show]}, totals, totals_ms,
+ *       more: {game: cursor} when a game the page had scrolled to the end of has new cards further down: scroll on from there}
+ *      or {reset: true} when too much changed to send piece by piece (a big import, a restore): the page reloads its cards.
+ *      Cards further down than the page has scrolled aren't sent: the page gets them when it scrolls there. */
+if (($_GET['action'] ?? '') === 'changes') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    try {
+        $pdo = app_db();
+        if (!live_on($pdo)) { echo json_encode(['live' => null]); exit; }
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        [$games, $f] = list_request($in);
+        $horizon = live_horizon($pdo);   // before reading anything, so a change saved while this runs comes next time
+        $since = (int)($in['since'] ?? 0);
+        if (random_int(1, 200) === 1) $pdo->exec('DELETE FROM inventory_changes WHERE changed_at < NOW() - INTERVAL ' . LIVE_KEEP_HOURS . ' HOUR LIMIT 100000');
+        if ($since <= 0 || $since < $horizon - (LIVE_KEEP_HOURS - 1) * 3600) { echo json_encode(['live' => $horizon, 'reset' => true]); exit; }
+
+        // Rows changed since then. Changes are looked up by time, 2 seconds earlier for safety; seeing one twice is harmless.
+        $st = $pdo->prepare('SELECT DISTINCT game, row_id FROM inventory_changes WHERE changed_at >= FROM_UNIXTIME(?) LIMIT ' . (LIVE_MAX_ROWS + 1));
+        $st->execute([$since - 2]);
+        $ids = [];
+        $n = 0;
+        foreach ($st->fetchAll(PDO::FETCH_NUM) as [$g, $id]) {
+            if ($g === '*' || ++$n > LIVE_MAX_ROWS) { echo json_encode(['live' => $horizon, 'reset' => true]); exit; }
+            if (in_array($g, $games, true)) $ids[$g][] = (int)$id;
+        }
+
+        $cursor = is_array($in['cursor'] ?? null) ? $in['cursor'] : [];
+        // How far down the page has scrolled overall: with "All games" one game's cards can all still be further down,
+        // but anything named before the last card shown would already be on the page
+        $last = null;
+        foreach ($cursor as $at) if (is_array($at) && count($at) === 2 && ($last === null || strcasecmp((string)$at[0], $last) > 0)) $last = (string)$at[0];
+        $out = ['live' => $horizon, 'cards' => [], 'removed' => new stdClass()];
+        $removed = [];
+        foreach ($ids as $g => $list) {
+            $t = GAME_TABLES[$g];
+            $c = table_columns($pdo, $t);
+            $name = name_col($c); $qty = qty_col($c); $set = set_col($c); $num = number_col($c);
+            [$where, $params] = filters_sql($c, $f);
+            // Already on the page or above where it has scrolled to: the same order the list uses (name, then id)
+            $at = $cursor[$g] ?? null;
+            $range = []; $rangeParams = [];
+            if ($at === false && $last === null) $range[] = '1';   // the whole list is loaded: everything goes in its place
+            elseif ($at === false) { $range[] = "`$name` <= ?"; $rangeParams[] = $last; }   // this game was loaded to its end
+            else {
+                if (is_array($at) && count($at) === 2) { $range[] = "(`$name` < ? OR (`$name` = ? AND id <= ?))"; array_push($rangeParams, (string)$at[0], (string)$at[0], (int)$at[1]); }
+                if ($last !== null) { $range[] = "`$name` < ?"; $rangeParams[] = $last; }
+            }
+            if (!$range) $range[] = '0';
+            $pinned = is_array($in['pinned'] ?? null) && is_array($in['pinned'][$g] ?? null) ? array_slice(array_map('intval', $in['pinned'][$g]), 0, 500) : [];
+            if ($pinned) { $range[] = 'id IN (' . implode(',', array_fill(0, count($pinned), '?')) . ')'; array_push($rangeParams, ...$pinned); }
+            $rows = [];
+            foreach (array_chunk($list, 1000) as $chunk) {
+                $q = $pdo->prepare("SELECT id, `$name` AS name, " . ($qty ? "`$qty`" : '1') . ' AS quantity, ' . ($set ? "`$set`" : 'NULL') . ' AS set_name, '
+                    . ($num ? "`$num`" : 'NULL') . ' AS num, card_condition, finish, image_url, (' . implode(' OR ', $range) . ") AS in_view FROM `$t`
+                    WHERE id IN (" . implode(',', array_fill(0, count($chunk), '?')) . ')' . ($where ? ' AND ' . implode(' AND ', $where) : ''));
+                $q->execute([...$rangeParams, ...$chunk, ...$params]);
+                foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) $rows[(int)$r['id']] = $r;
+            }
+            $show = [];
+            foreach ($list as $id) {
+                $r = $rows[$id] ?? null;
+                // Gone, no longer matching the search, or now further down than the page has scrolled (e.g. renamed)
+                if (!$r || !$r['in_view']) {
+                    $removed[$g][] = $id;
+                    // The page stopped scrolling through this game (it had reached its end), so it would never get this card:
+                    // tell it to carry on from where the whole page has got to
+                    if ($r && $at === false) $out['more'][$g] = [$last, 2147483647];   // after every id with that name (ids are INT)
+                    continue;
+                }
+                unset($r['in_view']);
+                $r['id'] = $id; $r['quantity'] = (int)$r['quantity']; $r['game'] = $g;
+                $show[] = $r;
+            }
+            resolve_images($pdo, $g, $show);
+            array_push($out['cards'], ...$show);
+        }
+        if ($removed) $out['removed'] = $removed;
+        // Totals count the whole inventory, which takes a while with a few hundred thousand cards, so the page asks for them
+        // only every so often while cards keep changing (it uses totals_ms to decide how often) and once more when they stop
+        $want = $in['totals'] ?? false;   // true = recount; 'if-changed' = recount if anything changed since last time
+        if ($want === true || ($want === 'if-changed' && $ids)) {
+            $t = microtime(true);
+            $out['totals'] = list_totals($pdo, $games, $f);
+            $out['totals_ms'] = (int)round((microtime(true) - $t) * 1000);
+        }
+        echo json_encode($out, JSON_UNESCAPED_UNICODE);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode(['error' => $e->getMessage()]);
+    }
+    exit;
+}
+
 if (($_GET['action'] ?? '') === 'list') {
     header('Content-Type: application/json; charset=utf-8');
     try {
         $pdo = app_db();
-        $game = $_GET['game'] ?? 'all';
-        $games = $game === 'all' ? array_keys(GAME_TABLES) : (isset(GAME_TABLES[$game]) ? [$game] : []);
-        if (!$games) throw new RuntimeException('Unknown game.');
-        $f = [
-            'q' => trim($_GET['q'] ?? ''),
-            'cond' => isset(CONDITIONS[$_GET['cond'] ?? '']) ? $_GET['cond'] : '',
-            'finish' => isset(FINISHES[$_GET['finish'] ?? '']) ? $_GET['finish'] : '',
-        ];
+        [$games, $f] = list_request($_GET);
         $limit = 60;
         // cursor = where each game's table left off: {"pokemon": [name, id] | null, "mtg": ...}; false = finished
         $cursor = json_decode($_GET['cursor'] ?? '', true) ?: [];
 
         $out = ['limit' => $limit];
-        if (!$cursor) { // first page: totals
-            $out['total'] = $out['copies'] = 0;
-            foreach ($games as $g) {
-                $c = table_columns($pdo, GAME_TABLES[$g]);
-                $qty = qty_col($c);
-                [$where, $params] = filters_sql($c, $f);
-                $nameC = name_col($c); $setC = set_col($c); $numC = number_col($c);
-                // printings = same card name + set + number (copies in different conditions/finishes share one picture)
-                $distinct = 'LOWER(TRIM(`' . $nameC . '`))' . ($setC ? ", LOWER(TRIM(IFNULL(`$setC`, '')))" : '') . ($numC ? ", LOWER(TRIM(IFNULL(`$numC`, '')))" : '');
-                $st = $pdo->prepare('SELECT COUNT(*), COALESCE(SUM(' . ($qty ? "`$qty`" : '1') . "), 0), COUNT(DISTINCT $distinct) FROM `" . GAME_TABLES[$g] . '`' . ($where ? ' WHERE ' . implode(' AND ', $where) : ''));
-                $st->execute($params);
-                [$n, $copies, $printings] = $st->fetch(PDO::FETCH_NUM);
-                $out['total'] += (int)$n; $out['copies'] += (int)$copies; $out['printings'] = ($out['printings'] ?? 0) + (int)$printings;
-            }
+        if (!$cursor) { // first page: where live updates start from (taken first, so nothing saved meanwhile is missed), and totals
+            $out['live'] = live_on($pdo) ? live_horizon($pdo) : null;
+            $out += list_totals($pdo, $games, $f);
         }
 
         // Fetch the next page from each game, then merge them in name order
@@ -449,6 +561,7 @@ page_head('Inventory', 'inventory', 'inventory-page');
 
         <div id="notice" class="notice error" role="alert" hidden></div>
         <p id="nocatalog" class="notice warn" hidden>Card pictures aren't set up yet. Open <a href="catalog_sync.php">Card catalog</a> to download them.</p>
+        <p id="liveNote" class="notice warn live-note" role="status" hidden>A lot of cards just changed on another computer (for example a big import). <button type="button" id="liveRefresh">Show the latest</button></p>
         <ul id="grid" class="grid"></ul>
         <p id="empty" class="note" hidden>No cards match. Try a different search, or add cards from <a href="import.php">Import</a>.</p>
         <div id="sentinel" aria-hidden="true"></div>
@@ -528,6 +641,9 @@ const $ = id => document.getElementById(id);
 const grid = $('grid'), summary = $('summary'), empty = $('empty'), notice = $('notice'), sentinel = $('sentinel'), form = $('filters'), search = $('q');
 const FINISH_LABELS = <?= json_encode(FINISHES) ?>;
 const state = { game: '<?= h($game) ?>', q: search.value, cond: '', finish: '', cursor: null, loading: false, done: false, gen: 0 };
+// Live updates (see pollChanges): since = server time the page is up to date to; writes counts this page's own saves in flight
+// totalsPending: cards changed since the totals line was last recounted; totalsAt: not before this time (ms)
+const live = { since: null, off: false, busy: false, writes: 0, timer: null, totalsPending: false, totalsAt: 0 };
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -550,22 +666,36 @@ function sortedCopies(g) {
 }
 const groupQty = g => g.copies.reduce((n, c) => n + c.quantity, 0);
 
-/** Adds or updates one inventory row, putting it in its printing's tile. */
-function upsert(card, { top = false, fromPage = false } = {}) {
+const tileGroup = new WeakMap();   // tile (li) => its printing group
+const byName = new Intl.Collator(undefined, { sensitivity: 'base' });
+/** Puts a new tile where it belongs alphabetically (cards that arrive from other computers). Tiles added at the top on this computer are skipped over. */
+function insertSorted(g) {
+  for (const li of grid.children) {
+    const other = tileGroup.get(li);
+    if (other && !other.top && byName.compare(other.name, g.name) > 0) { grid.insertBefore(g.li, li); return; }
+  }
+  grid.appendChild(g.li);
+}
+
+/** Adds or updates one inventory row, putting it in its printing's tile.
+ *  top: a new tile goes first (added on this computer, so it's easy to see); sorted: a new tile goes in name order. */
+function upsert(card, { top = false, fromPage = false, sorted = false } = {}) {
   const id = copyId(card), key = keyOf(card);
   let c = copies.get(id);
   if (c && c.gkey !== key) { detach(c, true); c = null; }
   if (c) Object.assign(c, card); else { c = card; copies.set(id, c); }
   c.gkey = key;
+  if (top) c.pinned = true;   // shown above where the page has scrolled to: live updates keep it up to date too
   let g = groups.get(key);
   if (!g) {
-    g = { key, game: c.game, name: c.name, set_name: c.set_name, num: c.num, image_url: c.image_url, copies: [] };
+    g = { key, game: c.game, name: c.name, set_name: c.set_name, num: c.num, image_url: c.image_url, copies: [], top };
     groups.set(key, g);
     g.li = el('li', 'card group-card');
+    tileGroup.set(g.li, g);
     g.li.tabIndex = 0; g.li.setAttribute('role', 'button');
     g.li.addEventListener('click', () => openView(g));
     g.li.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openView(g); } });
-    if (top) grid.prepend(g.li); else grid.appendChild(g.li);
+    if (top) grid.prepend(g.li); else if (sorted) insertSorted(g); else grid.appendChild(g.li);
     if (!fromPage) totals.printings += 1;
   }
   if (!g.copies.includes(c)) g.copies.push(c);
@@ -998,10 +1128,13 @@ function showTotals() {
   summary.textContent = `${totals.printings.toLocaleString()} different ${totals.printings === 1 ? 'card' : 'cards'}, ${totals.copies.toLocaleString()} total ${totals.copies === 1 ? 'copy' : 'copies'}`;
 }
 async function post(action, body) {
-  const r = await fetch('inventory.php?action=' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const d = await r.json();
-  if (d.error) throw new Error(d.error);
-  return d;
+  live.writes++;   // a live update that overlaps a change made here is asked for again, so it can't undo this change on screen
+  try {
+    const r = await fetch('inventory.php?action=' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    return d;
+  } finally { live.writes++; }
 }
 const copyLabel = c => `${c.name} (${[c.set_name, c.num].filter(Boolean).join(' ')}, ${c.card_condition}${c.finish !== 'normal' ? ', ' + FINISH_LABELS[c.finish] : ''})`;
 async function adjustCopy(c, delta, row) {
@@ -1061,9 +1194,11 @@ function toast(msg, undo) {
 }
 
 /* Infinite scroll */
-async function load(reset) {
+const clearGrid = () => { grid.innerHTML = ''; groups.clear(); copies.clear(); };
+/** reset: start again from the top. soft: keep showing the current cards until the new ones arrive (no blank flash). */
+async function load(reset, soft = false) {
   if (!reset && (state.loading || state.done)) return;
-  if (reset) { state.cursor = null; state.done = false; state.gen++; grid.innerHTML = ''; groups.clear(); copies.clear(); notice.hidden = true; }
+  if (reset) { state.cursor = null; state.done = false; state.gen++; notice.hidden = true; liveNote.hidden = true; if (!soft) clearGrid(); }
   const gen = state.gen; state.loading = true;
   try {
     const p = new URLSearchParams({ action: 'list', game: state.game, q: state.q, cond: state.cond, finish: state.finish });
@@ -1072,12 +1207,15 @@ async function load(reset) {
     const d = await r.json();
     if (gen !== state.gen) return;
     if (d.error) throw new Error(d.error);
+    if (reset && soft) clearGrid();
+    if (d.live !== undefined) { live.since = d.live; live.off = d.live === null; }
     d.cards.forEach(c => upsert(c, { fromPage: true }));
     loadPrices(d.cards);
     state.cursor = d.cursor;
     state.done = d.done;
     if (d.total !== undefined) {
       totals = { printings: d.printings ?? d.total, copies: d.copies };
+      live.totalsPending = false;
       showTotals();
       empty.hidden = d.total > 0;
     }
@@ -1101,6 +1239,77 @@ form.addEventListener('change', e => {
 let timer;
 search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.q = search.value.trim(); load(true); }, 300); });
 
+/* ---------- Live updates: cards added, changed or removed on other computers show up without reloading ----------
+ * Every few seconds the page asks for what changed since last time. Changed tiles update in place and glow for a moment;
+ * new ones slide into their place in name order. Cards further down than the page has scrolled to arrive with scrolling. */
+const LIVE_MS = 5000;
+const liveNote = $('liveNote');
+function flash(c) {
+  const g = groups.get(c.gkey); if (!g) return;
+  g.li.classList.remove('live-flash'); void g.li.offsetWidth;   // restart the glow if it's already running
+  g.li.classList.add('live-flash');
+}
+grid.addEventListener('animationend', e => { if (e.animationName.startsWith('liveFlash')) e.target.closest('.group-card')?.classList.remove('live-flash'); });
+
+const SHOWN = ['name', 'set_name', 'num', 'card_condition', 'finish', 'quantity', 'image_url'];
+function applyChanges(d) {
+  const fresh = [];
+  for (const [game, ids] of Object.entries(d.removed || {})) for (const id of ids) {
+    const c = copies.get(game + ':' + id);
+    if (c) { const g = groups.get(c.gkey); detach(c); if (g && groups.has(g.key)) flash(g.copies[0]); }
+  }
+  for (const card of d.cards) {
+    const old = copies.get(copyId(card));
+    if (old && SHOWN.every(k => old[k] === card[k])) continue;   // nothing new (often a change made on this computer)
+    const c = upsert(card, { fromPage: true, sorted: true });
+    fresh.push(c); flash(c);
+  }
+  if (d.totals) {
+    totals = { printings: d.totals.printings, copies: d.totals.copies }; showTotals(); empty.hidden = d.totals.total > 0;
+    // Recounting a big inventory takes a while: wait 20 times as long as it took before asking again (at most 30 s)
+    live.totalsPending = false; live.totalsAt = Date.now() + Math.min(30000, (d.totals_ms || 0) * 20);
+  } else if (d.cards.length || Object.keys(d.removed || {}).length) live.totalsPending = true;
+  const unpriced = fresh.filter(c => !c.priceState);
+  if (unpriced.length) loadPrices(unpriced);
+}
+
+async function pollChanges() {
+  clearTimeout(live.timer);
+  if (live.off || document.hidden) return;   // hidden tab: asks again as soon as it's shown
+  // Not ready, busy, or waiting for "Show the latest" (a new search also clears that): look again in a second
+  if (live.since === null || live.busy || state.loading || !liveNote.hidden) { live.timer = setTimeout(pollChanges, 1000); return; }
+  live.busy = true;
+  const gen = state.gen, writes = live.writes, at = JSON.stringify(state.cursor || {});
+  try {
+    const pinned = {};
+    copies.forEach(c => { if (c.pinned) (pinned[c.game] ||= []).push(c.id); });
+    const r = await fetch('inventory.php?action=changes', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ game: state.game, q: state.q, cond: state.cond, finish: state.finish, since: live.since, cursor: state.cursor || {}, pinned,
+                             totals: Date.now() < live.totalsAt ? false : (live.totalsPending ? true : 'if-changed') }) });
+    const d = await r.json();
+    if (r.status === 401) { showError(d.error); live.off = true; return; }   // signed out: say so instead of quietly going stale
+    if (d.error || d.live === null) { if (d.live === null) live.off = true; return; }
+    // The search, the scroll position or this computer's own changes moved on while asking: ask again next time
+    if (gen !== state.gen || writes !== live.writes || at !== JSON.stringify(state.cursor || {})) return;
+    if (d.reset) {
+      // Too much changed to send card by card (a big import, a restore). Near the top with nothing open: refresh quietly.
+      if (window.scrollY < 400 && !document.querySelector('dialog[open]')) await load(true, true);
+      else liveNote.hidden = false;
+      return;
+    }
+    applyChanges(d);
+    live.since = d.live;
+    if (d.more) {   // a game this page had reached the end of has new cards further down: let scrolling fetch them
+      state.cursor = { ...state.cursor, ...d.more }; state.done = false;
+      scrollObserver.unobserve(sentinel); scrollObserver.observe(sentinel);
+    }
+  } catch (e) { /* server busy or unreachable for a moment: try again next time */ }
+  finally { live.busy = false; if (!live.off) live.timer = setTimeout(pollChanges, LIVE_MS); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollChanges(); });
+$('liveRefresh').addEventListener('click', () => { load(true, true).then(() => pollChanges()); });
+
 load(true);
+live.timer = setTimeout(pollChanges, LIVE_MS);
 </script>
 <?php page_foot(); ?>

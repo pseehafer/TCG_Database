@@ -161,9 +161,12 @@ function restore_backup(PDO $pdo, string $path): array {
         }
     } catch (Throwable $e) {
         gzclose($gz);
+        $pdo->exec("DELETE FROM app_meta WHERE k = 'live:triggers'");
         throw new RuntimeException('The restore stopped partway (' . $e->getMessage() . '). Your data from just before the restore is saved as ' . $safety['file'] . '; restore that to go back.');
     }
     gzclose($gz);
+    // The restored tables came back without the live-update triggers: the next page load puts them back (and open pages reload)
+    $pdo->exec("DELETE FROM app_meta WHERE k = 'live:triggers'");
     if (!$done) throw new RuntimeException('That backup file is incomplete (it may have been cut off while copying). Your data from just before the restore is saved as ' . $safety['file'] . '.');
     return ['statements' => $n, 'safety' => $safety['file'], 'made' => $info['made'] ?? null];
 }
